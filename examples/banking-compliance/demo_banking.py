@@ -1,6 +1,6 @@
 """Offline banking & SecOps compliance demo: 4 asserted cases.
 
-Run:  make banking-demo   (or: ~/ai_env/bin/python examples/banking-compliance/demo_banking.py)
+Run:  make banking-demo   (or: python3 examples/banking-compliance/demo_banking.py)
 No network. No API key. tempfile workspace. Exit 0 on success, 1 on any failure.
 Passes identically on the native-pillar path and with CVA_FORCE_FALLBACK=1.
 """

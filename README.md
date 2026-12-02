@@ -136,6 +136,41 @@ CI (`.github/workflows/ci.yml`): job `pytest` + job `gates` (one step per
 suite, `llm-eval run` when installed, stdlib fallback runner otherwise).
 Any red gate fails the build.
 
+## Watchdog wrapper (autonomous, stdlib)
+
+The repo includes an autonomous watchdog wrapper: `scripts/run_watchdog.py`
+(stdlib-only, Popen + start_new_session + 2 reader threads + 1s loop +
+900s timeout + 300s stall detection + process-group kill, bounded output).
+
+```bash
+python3 scripts/run_watchdog.py --target demo --json
+python3 scripts/run_watchdog.py --target gates --json --timeout 900 --stall-timeout 300
+python3 scripts/run_watchdog.py --target all --json
+```
+
+With `--json`, the wrapper emits an additive JSON summary with at least:
+`job_id`/`run_id`, `status` (`DONE|FAILED|TIMEOUT|STALLED`), `exit_code`,
+`started_at`, `finished_at`, `duration_s`, `reason`, `tail`.
+
+Makefile: the `demo-wd` and `gates-wd` targets go through the watchdog;
+`demo` and `gates` stay unchanged for compatibility.
+
+## Verification (3 trials)
+
+`scripts/verify_3_trials.py` runs three independent trials (byte-compile,
+`pytest -q`, `make gates`) with the current interpreter (`sys.executable`).
+The verdict is `PASS 3/3` only if every trial passes:
+
+```bash
+python3 scripts/verify_3_trials.py
+```
+
+## Action gate / status JSON
+
+- `verified_agent.gates.run_suite_file` applies action-gate semantics: `0` allow, `2` deny (red gate / failed checks), `1` ask / fail-closed (usage, env, invalid, parse, unknown). On a red gate, no raw output is echoed; only the id, failed checks, and safe/masked info.
+- `VerifiedAgent.ask()` adds additive top-level fields `scores`, `rejected`, `backtracks_count` without breaking the existing `backends` field (`memory`, `rag`, `gate`).
+- `emit_summary(result, json_mode=False)` and `print_status(result, json_mode=False)` are exposed; `demo/demo.py --json` uses this path.
+
 ## Links
 
 - Dataset (Hugging Face): https://huggingface.co/datasets/SHENNN667/cited-rag-golden-52

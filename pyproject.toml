@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "claude-verified-agent"
-version = "0.1.0"
+version = "0.2.0"
 description = "End-to-end verified agent demo: inter-agent memory (agent-context-bridge) + cited-or-refused RAG (cited-rag) + CI safety gates (llm-eval-ci). Stdlib only, offline, no API key."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -23,9 +23,9 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pytest>=7.0.0"]
 pillars = [
-  "agent-context-bridge==0.3.2",
-  "cited-rag==0.1.1",
-  "llm-eval-ci==0.1.2",
+  "agent-context-bridge>=0.4.0",
+  "cited-rag>=0.2.0",
+  "llm-eval-ci>=0.2.0",
 ]
 
 [tool.setuptools.packages.find]

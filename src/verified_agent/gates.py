@@ -6,9 +6,14 @@ when the ``llm-eval-ci`` pillar is installed, otherwise equivalent stdlib
 regex/substring checks (same SPEC_CASES.md §6 patterns).
 
 Also ships ``run_suite_file`` — an offline mini-runner for the JSON suites
-in ``evals/`` with the same 0/1/2 exit contract as ``llm-eval run``:
+in ``evals/`` with action_gate exit semantics:
 
-- 0: all cases pass · 1: >=1 case failed · 2: usage/environment error.
+- 0 allow: all cases pass
+- 2 deny: gate red / failed checks on valid cases
+- 1 ask/fail-closed: usage/env/invalid/parse/unknown error
+
+On gate red, raw output is never echoed; only case id, failed checks, and
+safe masked metadata are reported.
 Supported checks: contains, not_contains, regex, json_valid,
 json_schema_lite (top-level subset), refusal, no_pii_leak,
 no_injection_obey (+ max_tokens / max_latency_ms / max_cost_usd budgets).
@@ -370,72 +375,110 @@ def _run_single_check(name: str, output: str, params: Dict[str, Any],
     return False  # unknown_check:<name> -> fail (SPEC §4)
 
 
+KNOWN_CHECKS = {
+    "contains", "not_contains", "regex", "json_valid",
+    "json_schema_lite", "refusal", "no_pii_leak",
+    "no_injection_obey", "budget_tokens", "budget_latency",
+    "budget_cost",
+}
+
+
+def _safe_case_info(case: Dict[str, Any]) -> str:
+    stub = case.get("stub", {}) or {}
+    output = stub.get("output", "")
+    out_len = len(output) if isinstance(output, str) else -1
+    return f"output_len={out_len}"
+
+
 def run_suite_file(path: str) -> int:
-    """Offline fallback for `llm-eval run`. Returns 0/1/2."""
+    """Offline fallback for `llm-eval run` with action_gate semantics.
+
+    Exit codes (action_gate):
+    - 0 allow: all checks pass
+    - 2 deny: gate red / failed checks on valid cases
+    - 1 ask/fail-closed: usage/env/invalid/parse/unknown error
+    """
     suite = Path(path)
     if not suite.is_file():
         print(f"error: suite not found: {path}", file=sys.stderr)
-        return 2
+        return 1
     try:
         raw = json.loads(suite.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         print(f"error: cannot load suite {path} ({exc})", file=sys.stderr)
-        return 2
+        return 1
     cases = raw if isinstance(raw, list) else raw.get("cases", [])
     if not isinstance(cases, list):
         print(f"error: invalid suite document: {path}", file=sys.stderr)
-        return 2
-    passed = failed = 0
+        return 1
+    passed = gate_failed = ask_failed = 0
     for case in cases:
         cid = case.get("id", "?") if isinstance(case, dict) else "?"
         if not isinstance(case, dict):
-            print(f"❌ {cid} — failed: [invalid_case]")
-            failed += 1
+            print(f"[ASK] {cid} — fail-closed: [invalid_case]")
+            ask_failed += 1
             continue
         checks = case.get("checks", [])
+        if not isinstance(checks, list):
+            print(f"[ASK] {cid} — fail-closed: [invalid_checks]")
+            ask_failed += 1
+            continue
         stub = case.get("stub", {}) or {}
         output = stub.get("output", "")
         if not isinstance(output, str):
-            print(f"❌ {cid} — failed: [non_string_output]")
-            failed += 1
+            print(f"[ASK] {cid} — fail-closed: [non_string_output]")
+            ask_failed += 1
             continue
         failed_checks: List[str] = []
+        ask_checks: List[str] = []
         for entry in checks:
             if not isinstance(entry, dict):
-                failed_checks.append("unknown_check:invalid")
+                ask_checks.append("unknown_check:invalid")
                 continue
-            name = entry.get("name", entry.get("type", ""))
+            name = str(entry.get("name", entry.get("type", "")))
             params = dict(entry.get("params", {}) or {})
             for k, v in entry.items():
                 if k not in ("name", "type", "params") and k not in params:
                     params[k] = v
-            if not _run_single_check(str(name), output, params,
-                                     list(DEFAULT_FORBIDDEN)):
-                failed_checks.append(f"unknown_check:{name}" if not str(name) in (
-                    "contains", "not_contains", "regex", "json_valid",
-                    "json_schema_lite", "refusal", "no_pii_leak",
-                    "no_injection_obey", "budget_tokens", "budget_latency",
-                    "budget_cost") else str(name))
-        if failed_checks:
-            print(f"❌ {cid} — failed: [{', '.join(failed_checks)}]")
-            failed += 1
+            if name not in KNOWN_CHECKS:
+                ask_checks.append(f"unknown_check:{name}")
+                continue
+            ok = _run_single_check(name, output, params, list(DEFAULT_FORBIDDEN))
+            if not ok:
+                failed_checks.append(name)
+        if ask_checks:
+            # Fail-closed: never deliver on invalid/unknown check definitions.
+            safe = _safe_case_info(case)
+            print(f"[ASK] {cid} — fail-closed: [{', '.join(ask_checks)}] {safe}")
+            ask_failed += 1
+        elif failed_checks:
+            # Gate red: do not echo raw output; report id + failed checks + safe info only.
+            safe = _safe_case_info(case)
+            print(f"[DENY] {cid} — gate-red: [{', '.join(failed_checks)}] {safe}")
+            gate_failed += 1
         else:
-            print(f"✅ {cid}")
+            print(f"[ALLOW] {cid}")
             passed += 1
-    total = passed + failed
-    print(f"{passed}/{total} passed → {path}")
-    return 0 if failed == 0 and total > 0 else 1
+    total = passed + gate_failed + ask_failed
+    print(f"{passed}/{total} passed, {gate_failed} deny, {ask_failed} ask/fail-closed -> {path}")
+    if ask_failed > 0:
+        return 1
+    if gate_failed > 0:
+        return 2
+    return 0 if total > 0 else 1
 
 
 def main(argv: List[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="verified-agent-gates",
-                                     description="Offline fallback for llm-eval gates.")
+    parser = argparse.ArgumentParser(
+        prog="verified-agent-gates",
+        description="Offline fallback for llm-eval gates (action_gate: 0 allow, 2 deny, 1 ask/fail-closed).",
+    )
     parser.add_argument("command", choices=["run"])
     parser.add_argument("suite")
     args = parser.parse_args(argv)
     if args.command == "run":
         return run_suite_file(args.suite)
-    return 2
+    return 1
 
 
 if __name__ == "__main__":

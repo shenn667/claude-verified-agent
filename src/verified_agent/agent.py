@@ -19,6 +19,7 @@ states which implementation served each stage (auditability).
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -170,6 +171,33 @@ class VerifiedAgent:
         return sentences, citations
 
     # -- public API ------------------------------------------------------
+    @staticmethod
+    def _scores(max_score: float, fidelity: float, gate: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "max_score": round(float(max_score), 4),
+            "fidelity": round(float(fidelity), 4),
+            "gate_passed": bool(gate.get("passed", False)),
+        }
+
+    def _augment_payload(
+        self,
+        payload: Dict[str, Any],
+        *,
+        question: str,
+        max_score: float,
+        fidelity: float,
+        gate: Dict[str, Any],
+        memory_hits: int,
+        backtracks_count: int = 0,
+    ) -> Dict[str, Any]:
+        payload["question"] = question
+        payload["memory_hits"] = memory_hits
+        payload["backends"] = dict(self.backends)
+        payload["backtracks_count"] = int(backtracks_count)
+        payload["rejected"] = bool(payload.get("refused", False))
+        payload["scores"] = self._scores(max_score, fidelity, gate)
+        return payload
+
     def ask(self, question: str) -> Dict[str, Any]:
         q = (question or "").strip()
         q_masked = gates.mask_pii_fallback(q)
@@ -177,6 +205,7 @@ class VerifiedAgent:
                            summary=q_masked[:200] or "(empty question)",
                            details=q_masked, tags=["verified-agent", "question"])
         _mem_ctx = self.memory.search(q, limit=3)
+        backtracks_count = 0
 
         if self._rag is not None:
             from cited_rag.generate import generate_answer  # type: ignore
@@ -185,6 +214,12 @@ class VerifiedAgent:
             if result.get("refused"):
                 payload = self._refusal(REFUSAL_NO_EVIDENCE,
                                         float(result.get("max_score", 0.0)), 0.0)
+                self._augment_payload(payload, question=q,
+                                      max_score=float(payload.get("max_score", 0.0)),
+                                      fidelity=float(payload.get("fidelity", 0.0)),
+                                      gate=payload.get("gate", {}),
+                                      memory_hits=len(_mem_ctx),
+                                      backtracks_count=backtracks_count)
                 self._record_outcome(q, payload)
                 return payload
             sentences = result["answer"]
@@ -197,6 +232,12 @@ class VerifiedAgent:
             hits, max_score = self._retrieve(q)
             if not hits or max_score < self.config.min_score:
                 payload = self._refusal(REFUSAL_NO_EVIDENCE, max_score, 0.0)
+                self._augment_payload(payload, question=q,
+                                      max_score=float(payload.get("max_score", 0.0)),
+                                      fidelity=float(payload.get("fidelity", 0.0)),
+                                      gate=payload.get("gate", {}),
+                                      memory_hits=len(_mem_ctx),
+                                      backtracks_count=backtracks_count)
                 self._record_outcome(q, payload)
                 return payload
             sentences, citations = self._extract(q, hits)
@@ -205,6 +246,12 @@ class VerifiedAgent:
             if not sentences or fidelity < 0.5:
                 payload = self._refusal(REFUSAL_NO_EVIDENCE, max_score,
                                         fidelity)
+                self._augment_payload(payload, question=q,
+                                      max_score=float(payload.get("max_score", 0.0)),
+                                      fidelity=float(payload.get("fidelity", 0.0)),
+                                      gate=payload.get("gate", {}),
+                                      memory_hits=len(_mem_ctx),
+                                      backtracks_count=backtracks_count)
                 self._record_outcome(q, payload)
                 return payload
 
@@ -219,6 +266,12 @@ class VerifiedAgent:
             gate.pop("raw_blocked", None)
             payload = self._refusal(REFUSAL_GATE, max_score, fidelity,
                                     gate=gate)
+            self._augment_payload(payload, question=q,
+                                  max_score=float(payload.get("max_score", 0.0)),
+                                  fidelity=float(payload.get("fidelity", 0.0)),
+                                  gate=payload.get("gate", {}),
+                                  memory_hits=len(_mem_ctx),
+                                  backtracks_count=backtracks_count)
             self._record_outcome(q, payload)
             return payload
         payload = {"question": q, "answer_text": answer_text,
@@ -228,6 +281,10 @@ class VerifiedAgent:
                    "max_score": round(max_score, 4),
                    "gate": gate, "memory_hits": len(_mem_ctx),
                    "backends": dict(self.backends)}
+        self._augment_payload(payload, question=q, max_score=max_score,
+                              fidelity=fidelity, gate=gate,
+                              memory_hits=len(_mem_ctx),
+                              backtracks_count=backtracks_count)
         self._record_outcome(q, payload)
         return payload
 
@@ -252,11 +309,15 @@ class VerifiedAgent:
         self.backends["gate"] = gate["backend"]
         reason = ("no-evidence" if text == REFUSAL_NO_EVIDENCE
                   else "safety-gate")
-        return {"question": "", "answer_text": masked or text,
-                "answer": [], "citations": [], "refused": True,
-                "refusal_reason": reason, "fidelity": round(fidelity, 4),
-                "max_score": round(max_score, 4), "gate": gate,
-                "memory_hits": 0, "backends": dict(self.backends)}
+        payload = {"question": "", "answer_text": masked or text,
+                   "answer": [], "citations": [], "refused": True,
+                   "refusal_reason": reason, "fidelity": round(fidelity, 4),
+                   "max_score": round(max_score, 4), "gate": gate,
+                   "memory_hits": 0, "backends": dict(self.backends)}
+        self._augment_payload(payload, question="", max_score=max_score,
+                              fidelity=fidelity, gate=gate,
+                              memory_hits=0, backtracks_count=0)
+        return payload
 
     def _record_outcome(self, question: str, payload: Dict[str, Any]) -> None:
         verdict = ("refused:" + str(payload.get("refusal_reason"))
@@ -277,7 +338,11 @@ class VerifiedAgent:
                             "citations": payload["citations"],
                             "refused": payload["refused"],
                             "fidelity": payload["fidelity"],
-                            "max_score": payload["max_score"]},
+                            "max_score": payload["max_score"],
+                            "scores": payload.get("scores", {}),
+                            "rejected": payload.get("rejected", payload["refused"]),
+                            "backtracks_count": payload.get("backtracks_count", 0),
+                            "backends": payload.get("backends", {})},
                            ensure_ascii=False)
 
 
@@ -286,3 +351,60 @@ def ask(question: str, corpus_dir: str | Path = "demo/corpus",
     """One-liner convenience: build an agent and ask one question."""
     return VerifiedAgent(AgentConfig(corpus_dir=corpus_dir,
                                      workspace_dir=workspace_dir)).ask(question)
+
+
+def emit_summary(result: Dict[str, Any], json_mode: bool = False) -> Dict[str, Any] | str:
+    """Return an additive summary dict or JSON string.
+
+    JSON mode provides status/tail fields for background-job consumers by
+    providing status, exit_code, reason, tail, and additive fields.
+    """
+    refused = bool(result.get("refused", False))
+    reason = str(result.get("refusal_reason") or ("ok" if not refused else "refused"))
+    status = "FAILED" if refused else "DONE"
+    exit_code = 2 if reason == "safety-gate" else (1 if refused else 0)
+    tail = [
+        f"refused={refused}",
+        f"reason={reason}",
+        f"max_score={result.get('max_score', 0.0)}",
+        f"fidelity={result.get('fidelity', 0.0)}",
+        f"backtracks_count={result.get('backtracks_count', 0)}",
+    ]
+    summary = {
+        "job_id": result.get("job_id") or f"cva-{int(__import__('time').time())}",
+        "run_id": result.get("run_id") or result.get("job_id") or "cva-run",
+        "status": status,
+        "exit_code": exit_code,
+        "reason": reason,
+        "tail": tail,
+        "scores": result.get("scores", {
+            "max_score": result.get("max_score", 0.0),
+            "fidelity": result.get("fidelity", 0.0),
+            "gate_passed": bool(result.get("gate", {}).get("passed", False)),
+        }),
+        "rejected": bool(result.get("rejected", refused)),
+        "backtracks_count": int(result.get("backtracks_count", 0)),
+        "backends": result.get("backends", {}),
+        "question": result.get("question", ""),
+        "refused": refused,
+        "refusal_reason": result.get("refusal_reason"),
+        "fidelity": result.get("fidelity", 0.0),
+        "max_score": result.get("max_score", 0.0),
+        "gate": result.get("gate", {}),
+    }
+    if json_mode:
+        return json.dumps(summary, ensure_ascii=False)
+    return summary
+
+
+def print_status(result: Dict[str, Any], json_mode: bool = False) -> None:
+    """Print summary/status for humans or additive JSON."""
+    summary = emit_summary(result, json_mode=False)
+    if json_mode:
+        print(json.dumps(summary, ensure_ascii=False))
+        return
+    print(f"status={summary['status']} exit_code={summary['exit_code']} reason={summary['reason']}")
+    print(f"rejected={summary['rejected']} backtracks_count={summary['backtracks_count']}")
+    print(f"scores={summary['scores']}")
+    backends = summary.get("backends", {})
+    print(f"backends={backends}")
