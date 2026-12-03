@@ -9,7 +9,7 @@ description = "End-to-end verified agent demo: inter-agent memory (agent-context
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
-authors = [{ name = "shenn667", email = "lehdev@yandex.com" }]
+authors = [{ name = "shenn667" }]
 keywords = ["agents", "rag", "citations", "evals", "offline", "claude"]
 classifiers = [
   "Programming Language :: Python :: 3",
