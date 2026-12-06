@@ -179,6 +179,14 @@ python3 scripts/verify_3_trials.py
 - Eval page: https://shenn667.github.io/eval/ (live, deployed from
   `shenn667/shenn667.github.io` main branch)
 
+## Reproduire le rapport
+
+Un exemple versionné de rapport est disponible dans [`evals/example_report.md`](evals/example_report.md). Pour le régénérer :
+
+```bash
+llm-eval run evals/tripwires.json --report evals/example_report.md --json /tmp/report.json
+```
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
